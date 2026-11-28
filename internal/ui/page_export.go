@@ -19,6 +19,38 @@ import (
 // exportTypeValueFromIndex / exportTypeIndexFromValue 两个函数中。
 var exportTypeKeys = []string{"按时间（time）", "按消息 ID（id）", "最近 N 条（last）"}
 
+// 导出消息类型过滤模式（索引即协议：0=预设，1=表达式）。
+const (
+	exportFilterModePreset = 0
+	exportFilterModeExpr   = 1
+)
+
+func exportFilterModeOptions() []string {
+	return []string{i18n.T("预设"), i18n.T("表达式")}
+}
+
+func exportFilterModeLabelAt(i int) string {
+	if i == exportFilterModeExpr {
+		return i18n.T("表达式")
+	}
+	return i18n.T("预设")
+}
+
+type exportExtGroup struct {
+	title string
+	exts  []string
+}
+
+func exportPresetExtGroups() []exportExtGroup {
+	return []exportExtGroup{
+		{title: i18n.T("文档"), exts: []string{".docx", ".xlsx", ".pptx", ".pdf", ".txt"}},
+		{title: i18n.T("图片"), exts: []string{".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"}},
+		{title: i18n.T("视频"), exts: []string{".mp4", ".mov", ".mkv"}},
+		{title: i18n.T("音频"), exts: []string{".mp3", ".flac", ".wav", ".m4a"}},
+		{title: i18n.T("压缩包"), exts: []string{".zip", ".rar", ".7z"}},
+	}
+}
+
 // exportTypeOptions 返回当前语言下的导出类型选项文本。
 func exportTypeOptions() []string {
 	out := make([]string, 0, len(exportTypeKeys))
@@ -91,9 +123,16 @@ type exportPage struct {
 	outputEntry *widget.Entry
 	outputBtn   *widget.Button
 
-	typeRadio   *widget.RadioGroup
-	rangeEntry  *widget.Entry
-	filterEntry *widget.Entry
+	typeRadio        *widget.RadioGroup
+	rangeEntry       *widget.Entry
+	filterModeRadio  *widget.RadioGroup
+	presetAddBtn     *widget.Button
+	presetClearBtn   *widget.Button
+	presetSummaryLbl *widget.Label
+	presetBox        *fyne.Container
+	filterEntry      *widget.Entry
+	filterBox        *fyne.Container
+	selectedExts     []string // 仅当次会话生效，不持久化
 
 	withContentCheck *widget.Check
 	allCheck         *widget.Check
@@ -135,9 +174,26 @@ func newExportPage(ctx *pageCtx) *exportPage {
 	p.rangeEntry.SetPlaceHolder(exportRangePlaceholder(cmdgen.DefaultExportType))
 	p.rangeEntry.Validator = func(s string) error { return cmdgen.ValidateRange(s) }
 
+	p.filterModeRadio = widget.NewRadioGroup(exportFilterModeOptions(), nil)
+	p.filterModeRadio.Horizontal = true
+	p.filterModeRadio.SetSelected(exportFilterModeLabelAt(exportFilterModePreset))
+
+	p.presetAddBtn = widget.NewButton(i18n.T("添加"), nil)
+	p.presetClearBtn = widget.NewButton(i18n.T("清空"), nil)
+	p.presetSummaryLbl = widget.NewLabel("")
+	p.presetSummaryLbl.Wrapping = fyne.TextWrapWord
+	p.updatePresetSummary()
+	p.presetBox = container.NewVBox(
+		container.NewHBox(p.presetAddBtn, p.presetClearBtn),
+		p.presetSummaryLbl,
+	)
+
 	p.filterEntry = widget.NewEntry()
 	p.filterEntry.SetPlaceHolder(i18n.T(`如 Views>200 && Media.Name endsWith '.zip'（留空 = 匹配全部）`))
 	p.filterEntry.SetText("")
+
+	p.filterBox = container.NewVBox(p.filterModeRadio, p.presetBox, p.filterEntry)
+	p.syncFilterModeUI()
 
 	p.withContentCheck = widget.NewCheck(i18n.T("附带消息内容（--with-content）"), nil)
 	p.withContentCheck.SetChecked(st.Bool(store.KeyExportWithContent, false))
@@ -171,6 +227,18 @@ func newExportPage(ctx *pageCtx) *exportPage {
 	p.rangeEntry.OnChanged = func(s string) {
 		p.refresh()
 	}
+	p.filterModeRadio.OnChanged = func(label string) {
+		p.syncFilterModeUI()
+		p.refresh()
+	}
+	p.presetAddBtn.OnTapped = func() {
+		p.openPresetDialog()
+	}
+	p.presetClearBtn.OnTapped = func() {
+		p.selectedExts = nil
+		p.updatePresetSummary()
+		p.refresh()
+	}
 	p.filterEntry.OnChanged = func(s string) {}
 	p.withContentCheck.OnChanged = func(v bool) { st.SetBool(store.KeyExportWithContent, v) }
 	p.allCheck.OnChanged = func(v bool) { st.SetBool(store.KeyExportAll, v) }
@@ -187,7 +255,7 @@ func newExportPage(ctx *pageCtx) *exportPage {
 		widget.NewFormItem(i18n.T("输出文件"), outputBox),
 		widget.NewFormItem(i18n.T("导出类型"), p.typeRadio),
 		widget.NewFormItem(i18n.T("范围"), p.rangeEntry),
-		widget.NewFormItem(i18n.T("过滤表达式"), p.filterEntry),
+		widget.NewFormItem(i18n.T("消息类型过滤"), p.filterBox),
 		widget.NewFormItem(i18n.T("附加选项"), container.NewVBox(
 			p.withContentCheck,
 			p.allCheck,
@@ -215,7 +283,8 @@ func (p *exportPage) toPage() *Page {
 		Controls: []fyne.Disableable{
 			p.chatEntry, p.topicEntry, p.replyEntry,
 			p.outputEntry, p.outputBtn,
-			p.typeRadio, p.rangeEntry, p.filterEntry,
+			p.typeRadio, p.rangeEntry,
+			p.filterModeRadio, p.presetAddBtn, p.presetClearBtn, p.filterEntry,
 			p.withContentCheck, p.allCheck, p.rawCheck,
 			p.startBtn,
 		},
@@ -223,11 +292,117 @@ func (p *exportPage) toPage() *Page {
 	}
 }
 
+func (p *exportPage) filterModeIndex() int {
+	return exportTypeIndexFromOptions(p.filterModeRadio.Options, p.filterModeRadio.Selected)
+}
+
+func (p *exportPage) syncFilterModeUI() {
+	if p.filterModeIndex() == exportFilterModeExpr {
+		p.presetBox.Hide()
+		p.filterEntry.Show()
+	} else {
+		p.presetBox.Show()
+		p.filterEntry.Hide()
+	}
+	if p.filterBox != nil {
+		p.filterBox.Refresh()
+	}
+}
+
+func (p *exportPage) updatePresetSummary() {
+	if len(p.selectedExts) == 0 {
+		p.presetSummaryLbl.SetText(i18n.T("未选择（匹配全部）"))
+		return
+	}
+	p.presetSummaryLbl.SetText(i18n.Tf("已选 {{.n}} 项：{{.exts}}", map[string]any{
+		"n":    len(p.selectedExts),
+		"exts": strings.Join(p.selectedExts, ", "),
+	}))
+}
+
+func (p *exportPage) openPresetDialog() {
+	if p.ctx.ctrl != nil && p.ctx.ctrl.Running() {
+		return
+	}
+	draft := make(map[string]bool, len(p.selectedExts))
+	for _, ext := range p.selectedExts {
+		draft[ext] = true
+	}
+
+	groups := exportPresetExtGroups()
+	var allChecks []*widget.Check
+	groupsBox := container.NewVBox()
+	for _, g := range groups {
+		title := widget.NewLabelWithStyle(g.title, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+		checks := make([]fyne.CanvasObject, 0, len(g.exts))
+		for _, ext := range g.exts {
+			ext := ext
+			chk := widget.NewCheck(ext, func(checked bool) {
+				draft[ext] = checked
+			})
+			chk.SetChecked(draft[ext])
+			allChecks = append(allChecks, chk)
+			checks = append(checks, chk)
+		}
+		groupsBox.Add(title)
+		groupsBox.Add(container.NewGridWithColumns(4, checks...))
+	}
+
+	selectAllBtn := widget.NewButton(i18n.T("全选"), func() {
+		for _, chk := range allChecks {
+			chk.SetChecked(true)
+		}
+	})
+	clearAllBtn := widget.NewButton(i18n.T("清空"), func() {
+		for _, chk := range allChecks {
+			chk.SetChecked(false)
+		}
+	})
+
+	body := container.NewBorder(
+		container.NewVBox(container.NewHBox(selectAllBtn, clearAllBtn), widget.NewSeparator()),
+		nil, nil, nil,
+		container.NewVScroll(groupsBox),
+	)
+
+	d := dialog.NewCustomConfirm(
+		i18n.T("选择文件类型"),
+		i18n.T("确定"),
+		i18n.T("取消"),
+		body,
+		func(ok bool) {
+			if !ok {
+				return
+			}
+			var next []string
+			for _, g := range groups {
+				for _, ext := range g.exts {
+					if draft[ext] {
+						next = append(next, ext)
+					}
+				}
+			}
+			p.selectedExts = next
+			p.updatePresetSummary()
+			p.refresh()
+		},
+		p.ctx.win,
+	)
+	// Fyne v2.8.1 要求先 Show 再 Resize，避免未创建弹窗对象时解引用空指针。
+	d.Show()
+	d.Resize(fyne.NewSize(480, 440))
+}
+
 func (p *exportPage) refresh() {
 	if p.startBtn == nil {
 		return
 	}
 	p.outputEntry.Disable() // 只读：仅可通过 [另存为] 修改
+	if len(p.selectedExts) == 0 {
+		p.presetClearBtn.Disable()
+	} else {
+		p.presetClearBtn.Enable()
+	}
 
 	// 校验与实际执行同一来源：任何会使 BuildExport 失败的输入都禁用 [开始] 并给出原因
 	reason := ""
@@ -242,6 +417,12 @@ func (p *exportPage) refresh() {
 
 // collect 收集表单并拼装命令行（refresh 与执行共用同一校验来源）。
 func (p *exportPage) collect() ([]string, error) {
+	filter := ""
+	if p.filterModeIndex() == exportFilterModeExpr {
+		filter = p.filterEntry.Text
+	} else {
+		filter = cmdgen.BuildExportExtFilter(p.selectedExts)
+	}
 	e := cmdgen.ExportArgs{
 		Chat:        strings.TrimSpace(p.chatEntry.Text),
 		Topic:       strings.TrimSpace(p.topicEntry.Text),
@@ -249,7 +430,7 @@ func (p *exportPage) collect() ([]string, error) {
 		Output:      strings.TrimSpace(p.outputEntry.Text),
 		Type:        exportTypeValueFromIndex(exportTypeIndexFromOptions(p.typeRadio.Options, p.typeRadio.Selected)),
 		Range:       strings.TrimSpace(p.rangeEntry.Text),
-		Filter:      p.filterEntry.Text,
+		Filter:      filter,
 		WithContent: p.withContentCheck.Checked,
 		All:         p.allCheck.Checked,
 		Raw:         p.rawCheck.Checked,

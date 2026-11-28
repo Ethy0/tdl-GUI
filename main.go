@@ -12,7 +12,7 @@ import (
 )
 
 // version 由构建时注入：-ldflags "-X main.version=x.y.z"
-var version = "1.2.0"
+var version = "1.3.0"
 
 func main() {
 	a := app.NewWithID("tdl-gui")

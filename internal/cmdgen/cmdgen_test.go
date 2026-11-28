@@ -322,6 +322,29 @@ func TestBuildExportErrors(t *testing.T) {
 	}
 }
 
+func TestBuildExportExtFilter(t *testing.T) {
+	tests := []struct {
+		name string
+		exts []string
+		want string
+	}{
+		{"nil", nil, ""},
+		{"empty", []string{}, ""},
+		{"blank and dot only", []string{"", "  ", "."}, ""},
+		{"single with dot", []string{".pdf"}, "lower(Media.Name) endsWith '.pdf'"},
+		{"single without dot", []string{"mp4"}, "lower(Media.Name) endsWith '.mp4'"},
+		{"case normalization and dedup", []string{".DOCX", " png ", ".docx", "PNG"}, "lower(Media.Name) endsWith '.docx' || lower(Media.Name) endsWith '.png'"},
+		{"multiple", []string{".docx", ".pdf", ".mp4"}, "lower(Media.Name) endsWith '.docx' || lower(Media.Name) endsWith '.pdf' || lower(Media.Name) endsWith '.mp4'"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := BuildExportExtFilter(tt.exts); got != tt.want {
+				t.Fatalf("got %q want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestBuildLogin(t *testing.T) {
 	got, err := BuildLogin(GlobalFlags{TdlPath: "t.exe"}, LoginArgs{NS: "work"})
 	if err != nil {

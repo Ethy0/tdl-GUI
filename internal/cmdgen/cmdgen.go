@@ -385,6 +385,34 @@ func BuildUpload(g GlobalFlags, u UploadArgs) ([]string, error) {
 	return args, nil
 }
 
+// BuildExportExtFilter 将扩展名列表（如 [".pdf", ".mp4"]）拼装为 tdl chat export 的 -f 表达式。
+// 每个扩展名会被去空白、小写归一化、补全前导 '.' 并去重（保序）；空列表返回 ""（不拼入 -f）。
+func BuildExportExtFilter(exts []string) string {
+	if len(exts) == 0 {
+		return ""
+	}
+	seen := make(map[string]bool, len(exts))
+	parts := make([]string, 0, len(exts))
+	for _, raw := range exts {
+		ext := strings.ToLower(strings.TrimSpace(raw))
+		if ext == "" || ext == "." {
+			continue
+		}
+		if !strings.HasPrefix(ext, ".") {
+			ext = "." + ext
+		}
+		if seen[ext] {
+			continue
+		}
+		seen[ext] = true
+		parts = append(parts, fmt.Sprintf("lower(Media.Name) endsWith '%s'", ext))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " || ")
+}
+
 // BuildExport 拼装 `chat export` 子命令。
 func BuildExport(g GlobalFlags, e ExportArgs) ([]string, error) {
 	var errs []error

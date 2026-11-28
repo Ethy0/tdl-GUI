@@ -1161,3 +1161,98 @@ func TestSettingsLangSelect(t *testing.T) {
 		t.Fatal("语言下拉框应登记到 Page.Controls（执行期需变灰锁定）")
 	}
 }
+
+// TestExportPageFilterModes 校验导出页"消息类型过滤"两种模式（预设默认且空 / 表达式 / 锁定 / 不持久化）。
+func TestExportPageFilterModes(t *testing.T) {
+	ctx, _ := newTestCtx(t)
+	ctx.st.SetStr(store.KeySettingsTdlPath, "tdl.exe")
+	p := newExportPage(ctx)
+
+	// 默认模式为"预设"，已选为空，不拼入 -f
+	if p.filterModeIndex() != exportFilterModePreset {
+		t.Fatalf("默认过滤模式应为预设（0），实际 %d", p.filterModeIndex())
+	}
+	if !p.presetBox.Visible() || p.filterEntry.Visible() {
+		t.Fatalf("默认应显示预设区并隐藏表达式输入框：preset=%v entry=%v", p.presetBox.Visible(), p.filterEntry.Visible())
+	}
+	if !p.presetClearBtn.Disabled() {
+		t.Fatal("未选择任何预设类型时 [清空] 应禁用")
+	}
+	args, err := p.collect()
+	if err != nil {
+		t.Fatalf("collect 失败：%v", err)
+	}
+	for _, a := range args {
+		if a == "-f" {
+			t.Fatalf("默认空预设不应拼入 -f：%v", args)
+		}
+	}
+
+	// 设置预设类型后生成 lower(Media.Name) endsWith 表达式
+	p.selectedExts = []string{".pdf", ".mp4"}
+	p.updatePresetSummary()
+	p.refresh()
+	if p.presetClearBtn.Disabled() {
+		t.Fatal("已选预设类型时 [清空] 应启用")
+	}
+	if !strings.Contains(p.presetSummaryLbl.Text, ".pdf") || !strings.Contains(p.presetSummaryLbl.Text, ".mp4") {
+		t.Fatalf("摘要应展示已选类型，实际 %q", p.presetSummaryLbl.Text)
+	}
+	args, err = p.collect()
+	if err != nil {
+		t.Fatalf("collect 失败：%v", err)
+	}
+	joined := strings.Join(args, " ")
+	wantFilter := "lower(Media.Name) endsWith '.pdf' || lower(Media.Name) endsWith '.mp4'"
+	if !strings.Contains(joined, "-f "+wantFilter) {
+		t.Fatalf("预设过滤参数不符\n实际: %v\n期望包含: -f %s", args, wantFilter)
+	}
+
+	// 切换到"表达式"：预设状态保留，执行按表达式生效
+	p.filterModeRadio.SetSelected(exportFilterModeLabelAt(exportFilterModeExpr))
+	if p.presetBox.Visible() || !p.filterEntry.Visible() {
+		t.Fatalf("切换表达式后应隐藏预设区并显示输入框：preset=%v entry=%v", p.presetBox.Visible(), p.filterEntry.Visible())
+	}
+	p.filterEntry.SetText("Views>200")
+	args, err = p.collect()
+	if err != nil {
+		t.Fatalf("collect 失败：%v", err)
+	}
+	if !strings.Contains(strings.Join(args, " "), "-f Views>200") {
+		t.Fatalf("表达式模式应拼入自定义 -f，实际 %v", args)
+	}
+
+	// 切回"预设"：之前勾选的类型应保留
+	p.filterModeRadio.SetSelected(exportFilterModeLabelAt(exportFilterModePreset))
+	if len(p.selectedExts) != 2 {
+		t.Fatalf("切回预设应保留当次会话已选类型，实际 %v", p.selectedExts)
+	}
+
+	// 点击清空后恢复为空
+	test.Tap(p.presetClearBtn)
+	if len(p.selectedExts) != 0 || !p.presetClearBtn.Disabled() {
+		t.Fatalf("清空后预设应为空且 [清空] 禁用：exts=%v dis=%v", p.selectedExts, p.presetClearBtn.Disabled())
+	}
+
+	// 执行期锁定应包含新控件
+	pg := p.toPage()
+	for _, want := range []fyne.Disableable{p.filterModeRadio, p.presetAddBtn, p.presetClearBtn} {
+		found := false
+		for _, c := range pg.Controls {
+			if c == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("控件 %T 未登记到导出页 Page.Controls", want)
+		}
+	}
+
+	// 不持久化：重建页面后默认回到"预设"且为空
+	p.selectedExts = []string{".docx"}
+	p2 := newExportPage(ctx)
+	if p2.filterModeIndex() != exportFilterModePreset || len(p2.selectedExts) != 0 {
+		t.Fatalf("重建导出页不应保留过滤模式或预设选择：mode=%d exts=%v", p2.filterModeIndex(), p2.selectedExts)
+	}
+}
